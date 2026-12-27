@@ -24,7 +24,7 @@ jobs:
       github.event.workflow_run.conclusion == 'cancelled'
     runs-on: ubuntu-latest
     env:
-      MAX_ATTEMPTS: 20      # 单个 run 最多自动重跑到这里（含原始那次）
+      MAX_ATTEMPTS: 100      # 单个 run 最多自动重跑到这里（含原始那次）
       QUIET_DELAY: 120     # 重跑前等两分钟，错开高峰瞬间
     steps:
       - name: 判断是否属于“抢不到机器”
