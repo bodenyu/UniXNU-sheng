@@ -1,0 +1,100 @@
+# 自动重跑：当 package 因 macOS arm64 主机荒（runner 没分配到、0 步骤、注解含 not acquired）被取消时，
+# 自动再点一次 Re-run failed jobs，直到成功或用满次数。
+# 放置位置：仓库默认分支（main）的 .github/workflows/rerun-on-runner-shortage.yml
+name: rerun-on-runner-shortage
+
+on:
+  workflow_run:
+    workflows: ["package"]
+    types: [completed]
+
+permissions:
+  actions: write   # 需要它才能调用 rerun 接口
+  contents: read
+
+concurrency:
+  group: rerun-package-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  rerun:
+    # 只在失败/取消时进来；成功就跑完了，不用管
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'cancelled'
+    runs-on: ubuntu-latest
+    env:
+      MAX_ATTEMPTS: 8      # 单个 run 最多自动重跑到这里（含原始那次）
+      QUIET_DELAY: 120     # 重跑前等两分钟，错开高峰瞬间
+    steps:
+      - name: 判断是否属于“抢不到机器”
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          echo "run=$RUN_ID attempt=$ATTEMPT max=$MAX_ATTEMPTS"
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "已达最大重跑次数，停止自动重跑"
+            echo "rerun=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          jobs_json=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100")
+
+          # 抢不到机器的特征：步骤数为 0，且 runner_id 为 0/null
+          zero_step=$(echo "$jobs_json" | jq -r '
+            [.jobs[] | select((.steps|length) == 0 and ((.runner_id == 0) or (.runner_id == null)))] | length')
+          echo "0 步骤的任务数: $zero_step"
+
+          if [ "$zero_step" -eq 0 ]; then
+            echo "失败的任务都跑过步骤，说明是真实编译/脚本失败，不自动重跑"
+            echo "rerun=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 再看注解，确认是 not acquired，而不是被人工取消
+          reason_ok=false
+          for job_id in $(echo "$jobs_json" | jq -r '
+              .jobs[] | select((.steps|length) == 0) | .id'); do
+            msgs=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "$GITHUB_API_URL/repos/$REPO/check-runs/$job_id/annotations" \
+              | jq -r '.[].message' || true)
+            echo "job $job_id 注解: $msgs"
+            if echo "$msgs" | grep -qi "not acquired by Runner"; then
+              reason_ok=true
+            fi
+          done
+
+          if [ "$reason_ok" = "true" ]; then
+            echo "确认是 runner 主机荒，准备重跑"
+            echo "rerun=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "注解里没有 not acquired，可能是人工取消或其他原因，不自动重跑"
+            echo "rerun=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 等待片刻后重跑失败的任务
+        if: steps.decide.outputs.rerun == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          sleep "$QUIET_DELAY"
+          code=$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs")
+          echo "rerun HTTP $code"
+          if [ "$code" != "201" ]; then
+            echo "重跑请求没被接受（$code），退出"
+            exit 1
+          fi
